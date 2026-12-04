@@ -79,6 +79,6 @@ touches real `~/.codex` or Claude data):
 $ ./test_omnibus.py
 ```
 
-Desktop app updates can shift SQLite version suffixes or session layouts. See
-`.agents/skills/desktop-chat/SKILL.md` for the post-update verification checklist
-and reverse-engineering notes.
+Desktop app updates can shift SQLite version suffixes, CLI flags, or session
+layouts. See `.agents/skills/omnibus-maintenance/SKILL.md` for the update
+survival guide, diagnostic probes, and reverse-engineering playbooks.
