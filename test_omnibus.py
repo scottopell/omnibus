@@ -296,6 +296,47 @@ class OmnibusTests(unittest.TestCase):
                     pass
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_claude_3p_discovery_profile_and_audit_fallback(self):
+        # Add a second root named Claude-3p alongside the 1p root via pathsep
+        cl_3p = self.root / "Claude-3p"
+        lam_reg = cl_3p / "local-agent-mode-sessions" / "org1" / "acct1"
+        lam_root = lam_reg / "cafebabe"
+        lam_root.mkdir(parents=True, exist_ok=True)
+        lam3p_id = "33333333-4444-4555-8666-777777777777"
+        (lam_reg / "local_cafebabe-0000-4000-8000-000000000000.json").write_text(json.dumps({
+            "sessionId": "local_cafebabe-0000-4000-8000-000000000000",
+            "cliSessionId": lam3p_id,
+            "title": "Gateway 3P session",
+            "cwd": str(lam_root / "outputs"),
+            "lastActivityAt": 4000000,
+        }))
+        # Only audit.jsonl exists (no .claude/projects/) -> read must still succeed
+        audit = lam_root / "audit.jsonl"
+        audit.write_text(json.dumps({"type": "user", "uuid": "u3p", "message": {"content": "hello from 3p"}}) + "\n")
+        self.env["CLAUDE_APP_SUPPORT"] = os.pathsep.join([str(self.root / "claude_app"), str(cl_3p)])
+
+        r = self.run_cli("list", "-b", "claude", "--json")
+        self.assertEqual(r.returncode, 0)
+        sessions = json.loads(r.stdout)["sessions"]
+        by_id = {s["id"]: s for s in sessions}
+        self.assertIn(lam3p_id, by_id)
+        self.assertEqual(by_id[lam3p_id]["profile"], "3p")
+        self.assertTrue(by_id[lam3p_id]["has_transcript"])
+        self.assertEqual(by_id["11111111-2222-4333-8444-555555555555"]["profile"], "1p")
+
+        r2 = self.run_cli("read", lam3p_id, "--json")
+        self.assertEqual(r2.returncode, 0)
+        items = json.loads(r2.stdout)["items"]
+        self.assertEqual([i["text"] for i in items], ["hello from 3p"])
+
+        # Preferred bundled CLI under Claude-3p wins for 3p sessions
+        cli_3p = cl_3p / "claude-code" / "2.1.300" / "h" / "claude.app" / "Contents" / "MacOS" / "claude"
+        cli_1p = self.root / "claude_app" / "claude-code" / "2.1.308" / "h" / "claude.app" / "Contents" / "MacOS" / "claude"
+        for p in (cli_3p, cli_1p):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        self.assertEqual(omnibus.cl_binary(preferred_root=str(cl_3p)), str(cli_3p))
+
     def test_claude_watch_starts_at_eof_and_handles_torn_lines(self):
         proj = next((self.root / "claude_cfg" / "projects").iterdir())
         tfile = proj / "11111111-2222-4333-8444-555555555555.jsonl"

@@ -52,13 +52,13 @@ NOT supported: `claude:chat` (claude.ai chat mode), legacy pre-VM cowork layouts
 
 ## Claude Backend Internals
 
-- **Registries** under `~/Library/Application Support/Claude/`:
+- **Registries** under `~/Library/Application Support/{Claude,Claude-3p}/` (both first-party `1p` and gateway third-party `3p` roots scanned automatically; `CLAUDE_APP_SUPPORT` accepts a pathsep-separated override):
   - `claude-code-sessions/<org>/<acct>/local_*.json` (`claude:code`)
   - `local-agent-mode-sessions/<org>/<acct>/local_*.json` (`claude:lam`)
 - **Transcript lookup**:
   - `claude:code`: `~/.claude/projects/<slug>/<cliSessionId>.jsonl` where `<slug>` replaces every non-alphanumeric char in `cwd` with `-` (`re.sub(r"[^A-Za-z0-9]", "-", cwd)`).
-  - `claude:lam`: record `cwd` points at `<root>/outputs`; session root is `dirname(cwd)`; transcript lives under `<root>/.claude/projects/*/<cliSessionId>.jsonl`; resume sets `CLAUDE_CONFIG_DIR=<root>/.claude`.
-- **CLI version lock**: always pick the highest numeric version under `~/Library/Application Support/Claude/claude-code/<ver>/<hash>/claude.app/Contents/MacOS/claude` (older PATH `claude` binaries fail to resume newer app sessions).
+  - `claude:lam`: record `cwd` points at `<root>/outputs` (fallback: `<shortId>` dir beside `local_<uuid>.json`); transcript lives under `<root>/.claude/projects/*/<cliSessionId>.jsonl` (read/watch fallback: `<root>/audit.jsonl`); resume sets `CLAUDE_CONFIG_DIR=<root>/.claude`.
+- **CLI version lock**: prefers the bundled CLI from the session's own app-support root (`Claude` vs `Claude-3p`), selecting the highest numeric version under `claude-code/<ver>/<hash>/claude.app/Contents/MacOS/claude` (older PATH `claude` binaries fail to resume newer app sessions).
 - **Send safety**: refuses `--async` (exit 2), refuses `claude:lam` without `--allow-host-resume` (exit 2), acquires per-session `flock`, refuses if another `--resume <id>` process is running or transcript `mtime < 45s` (exit 2). Prompt always passed on stdin (`claude --resume <id> -p --output-format json`).
 
 ## Post-Update Verification Checklist

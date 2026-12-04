@@ -82,7 +82,7 @@ HARNESS_SPECS: tuple[HarnessSpec, ...] = (
         app="Claude.app (Claude Code)",
         supported=True,
         canonical_store="Local JSONL under ~/.claude/projects/<slug>/",
-        roster_owner="App-private JSON (claude-code-sessions/*/*/local_*.json)",
+        roster_owner="App-private JSON ({Claude,Claude-3p}/claude-code-sessions/*/*/local_*.json)",
         cold_engine="Bundled claude binary (version-matched to app)",
         live_inbox="None (no external queue)",
         active_signal="Process check (active --resume) + transcript mtime < 45s heuristic + flock",
@@ -93,8 +93,8 @@ HARNESS_SPECS: tuple[HarnessSpec, ...] = (
         id="claude:lam",
         app="Claude.app (Local Agent Mode / Cowork)",
         supported=True,
-        canonical_store="Host-synced JSONL under local-agent-mode-sessions/<org>/<acct>/<short>/.claude/projects/",
-        roster_owner="App-private JSON (local-agent-mode-sessions/*/*/local_*.json)",
+        canonical_store="Host-synced JSONL under {Claude,Claude-3p}/local-agent-mode-sessions/<org>/<acct>/<short>/",
+        roster_owner="App-private JSON ({Claude,Claude-3p}/local-agent-mode-sessions/*/*/local_*.json)",
         cold_engine="Host-side bundled claude CLI (MISMATCH: app normally runs inside Linux VM)",
         live_inbox="None (no external queue)",
         active_signal="Process check + host-synced transcript mtime < 45s heuristic + flock",
@@ -132,11 +132,28 @@ def codex_home() -> str:
     return os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
 
 
-def claude_app_support() -> str:
-    return os.environ.get(
-        "CLAUDE_APP_SUPPORT",
-        os.path.expanduser("~/Library/Application Support/Claude"),
-    )
+def claude_app_support_dirs() -> list[tuple[str, str]]:
+    """Return [(profile_label, path), ...] for Claude Desktop data roots.
+
+    When CLAUDE_APP_SUPPORT is set, supports a single path or pathsep-separated
+    list. Otherwise checks both first-party `Claude` and third-party gateway
+    `Claude-3p` under ~/Library/Application Support.
+    """
+    override = os.environ.get("CLAUDE_APP_SUPPORT")
+    if override:
+        dirs = []
+        for raw in override.split(os.pathsep):
+            p = os.path.expanduser(raw.strip())
+            if not p:
+                continue
+            label = "3p" if os.path.basename(p.rstrip(os.sep)).lower().endswith("-3p") else "1p"
+            dirs.append((label, p))
+        return dirs
+    base = os.path.expanduser("~/Library/Application Support")
+    return [
+        ("1p", os.path.join(base, "Claude")),
+        ("3p", os.path.join(base, "Claude-3p")),
+    ]
 
 
 def claude_user_config() -> str:
@@ -774,18 +791,30 @@ def cx_send(session: dict[str, Any], message: str, *, async_mode: bool, timeout:
 
 
 # ---------------------------------------------------------------- claude backend
-def cl_binary() -> str:
-    """Prefer Claude.app's bundled CLI (numeric version sort); fall back to PATH."""
-    hits = glob.glob(
-        os.path.join(claude_app_support(), "claude-code", "*", "*", "claude.app", "Contents", "MacOS", "claude")
-    )
+def cl_binary(preferred_root: str | None = None) -> str:
+    """Prefer Claude.app's bundled CLI (numeric version sort); fall back to PATH.
 
+    When `preferred_root` (e.g. `.../Claude-3p`) is given, checks that root's
+    bundled CLI first before falling back across all Claude app support roots.
+    """
     def verkey(p: str) -> tuple[int, ...]:
         m = re.search(r"claude-code/(\d+(?:\.\d+)*)/", p)
         return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
 
-    if hits:
-        return max(hits, key=verkey)
+    roots: list[str] = []
+    if preferred_root:
+        roots.append(preferred_root)
+    for _, base in claude_app_support_dirs():
+        if base not in roots:
+            roots.append(base)
+
+    for base in roots:
+        hits = glob.glob(
+            os.path.join(base, "claude-code", "*", "*", "claude.app", "Contents", "MacOS", "claude")
+        )
+        if hits:
+            return max(hits, key=verkey)
+
     found = shutil.which("claude")
     if found:
         return found
@@ -811,6 +840,9 @@ def cl_find_transcript(d: dict[str, Any]) -> str | None:
             hits = glob.glob(os.path.join(root, ".claude", "projects", "*", glob_escape(cli) + ".jsonl"))
             if hits:
                 return max(hits, key=os.path.getmtime)
+            audit = os.path.join(root, "audit.jsonl")
+            if os.path.exists(audit):
+                return audit
         return None
     cfg = claude_user_config()
     direct = os.path.join(cfg, "projects", cl_slug(cwd), cli + ".jsonl")
@@ -858,27 +890,37 @@ def _num_ts(val: Any) -> float:
 
 
 def cl_raw_sessions(backend: str = "claude") -> list[dict[str, Any]]:
-    base = claude_app_support()
     out: list[dict[str, Any]] = []
     specs = [("claude-code-sessions", "code", "claude:code"), ("local-agent-mode-sessions", "lam", "claude:lam")]
-    for reg, kind, harness_id in specs:
-        if not backend_includes(backend, harness_id):
+    for profile, base in claude_app_support_dirs():
+        if not os.path.isdir(base):
             continue
-        for f in glob.glob(os.path.join(base, reg, "*", "*", "local_*.json")):
-            try:
-                with open(f, encoding="utf-8") as fh:
-                    d = json.load(fh)
-            except (json.JSONDecodeError, OSError):
+        for reg, kind, harness_id in specs:
+            if not backend_includes(backend, harness_id):
                 continue
-            if not d.get("cliSessionId"):
-                continue
-            d["_kind"] = kind
-            d["_harness"] = harness_id
-            d["_registry_file"] = f
-            if kind == "lam":
-                root = os.path.dirname(d.get("cwd") or "") if d.get("cwd") else None
-                d["_session_root"] = root if (root and os.path.isdir(root)) else None
-            out.append(d)
+            for f in glob.glob(os.path.join(base, reg, "*", "*", "local_*.json")):
+                try:
+                    with open(f, encoding="utf-8") as fh:
+                        d = json.load(fh)
+                except (json.JSONDecodeError, OSError):
+                    continue
+                if not d.get("cliSessionId"):
+                    continue
+                d["_kind"] = kind
+                d["_harness"] = harness_id
+                d["_profile"] = profile
+                d["_app_support"] = base
+                d["_registry_file"] = f
+                if kind == "lam":
+                    root = os.path.dirname(d.get("cwd") or "") if d.get("cwd") else None
+                    if not (root and os.path.isdir(root)):
+                        # Fallback: 2.x short-id dir beside local_<uuid>.json
+                        sid = (d.get("sessionId") or "").removeprefix("local_")
+                        short = sid.split("-", 1)[0]
+                        cand = os.path.join(os.path.dirname(f), short) if short else None
+                        root = cand if (cand and os.path.isdir(cand)) else None
+                    d["_session_root"] = root
+                out.append(d)
     out.sort(key=lambda d: _num_ts(d.get("lastActivityAt") or d.get("createdAt")), reverse=True)
     return out
 
@@ -888,6 +930,7 @@ def _cl_to_session(d: dict[str, Any], live_cwds: set[str] | None = None) -> dict
     tpath = cl_find_transcript(d)
     return {
         "harness": d["_harness"],
+        "profile": d.get("_profile", "1p"),
         "id": d["cliSessionId"],
         "desktop_session_id": d.get("sessionId"),
         "title": (d.get("title") or "(untitled)").replace("\n", " ").strip(),
@@ -1062,7 +1105,7 @@ def cl_send(
         if reason:
             raise OmnibusError(f"refusing to send: {reason}", code=EXIT_USAGE)
 
-        binp = cl_binary()
+        binp = cl_binary(preferred_root=raw.get("_app_support"))
         cmd = [binp, "--resume", cli, "-p", "--output-format", "json"]
         t0 = time.monotonic()
         p = subprocess.Popen(
@@ -1161,7 +1204,7 @@ def resolve_session(ref: str, backend: str) -> dict[str, Any]:
 
 def public_session(s: dict[str, Any]) -> dict[str, Any]:
     """Strip internal fields for JSON output."""
-    return {
+    out: dict[str, Any] = {
         "harness": s["harness"],
         "id": s["id"],
         "title": s["title"],
@@ -1172,18 +1215,36 @@ def public_session(s: dict[str, Any]) -> dict[str, Any]:
         "app_loaded": s.get("app_loaded", False),
         "has_transcript": bool(s.get("transcript_path")),
     }
+    if s.get("profile"):
+        out["profile"] = s["profile"]
+    return out
 
 
 # ---------------------------------------------------------------- commands
 def cmd_harnesses(as_json: bool) -> None:
     cx_ok = cx_available()
     cx_pids = cx_desktop_app_server_pids()
-    cl_code_ok = bool(glob.glob(os.path.join(claude_app_support(), "claude-code-sessions", "*", "*", "local_*.json")))
-    cl_lam_ok = bool(glob.glob(os.path.join(claude_app_support(), "local-agent-mode-sessions", "*", "*", "local_*.json")))
+    cl_dirs = claude_app_support_dirs()
+    cl_code_profiles = [
+        prof for prof, base in cl_dirs
+        if glob.glob(os.path.join(base, "claude-code-sessions", "*", "*", "local_*.json"))
+    ]
+    cl_lam_profiles = [
+        prof for prof, base in cl_dirs
+        if glob.glob(os.path.join(base, "local-agent-mode-sessions", "*", "*", "local_*.json"))
+    ]
     detected = {
         "codex": {"installed": cx_ok, "desktop_running": bool(cx_pids)},
-        "claude:code": {"installed": cl_code_ok, "desktop_running": bool(cl_process_signals()[0])},
-        "claude:lam": {"installed": cl_lam_ok, "desktop_running": None},
+        "claude:code": {
+            "installed": bool(cl_code_profiles),
+            "profiles": cl_code_profiles,
+            "desktop_running": bool(cl_process_signals()[0]),
+        },
+        "claude:lam": {
+            "installed": bool(cl_lam_profiles),
+            "profiles": cl_lam_profiles,
+            "desktop_running": None,
+        },
         "claude:chat": {"installed": False, "desktop_running": None},
     }
     rows = []
@@ -1231,7 +1292,8 @@ def cmd_list(backend: str, limit: int, as_json: bool) -> None:
         pin = "*" if s["pinned"] else " "
         state = "loaded" if s["app_loaded"] else "cold  "
         disk = "✓" if s["transcript_path"] else "✗"
-        print(f"{pin} {fmt_ts(s['updated_at_ms'])}  [{s['harness']:11}] {state} {disk} {s['id']}  {s['title'][:55]}")
+        tag = f"{s['harness']}:{s['profile']}" if s.get("profile") == "3p" else s["harness"]
+        print(f"{pin} {fmt_ts(s['updated_at_ms'])}  [{tag:14}] {state} {disk} {s['id']}  {s['title'][:55]}")
 
 
 def cmd_search(backend: str, term: str, as_json: bool) -> None:

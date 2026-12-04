@@ -12,7 +12,7 @@ stdlib only) for both humans and coding agents (`omnibus --agent`).
 |---|---|---|---|---|
 | **Status** | Supported | Supported | Read/watch; host-resume opt-in | Not supported |
 | **Canonical store** | Local SQLite + JSONL (`~/.codex`) | Local JSONL (`~/.claude/projects/<slug>/`) | Host-synced JSONL under session root | Server-only (~160 KB cache) |
-| **Roster owner** | Shared SQLite (`state_*.sqlite`) | App JSON (`claude-code-sessions/`) | App JSON (`local-agent-mode-sessions/`) | Server |
+| **Roster owner** | Shared SQLite (`state_*.sqlite`) | App JSON (`{Claude,Claude-3p}/claude-code-sessions/`) | App JSON (`{Claude,Claude-3p}/local-agent-mode-sessions/`) | Server |
 | **Cold engine** | Bundled `codex exec resume` | Bundled `claude --resume` | Host-side bundled `claude` (app uses Linux VM) | None |
 | **Live inbox** | `queue_*.sqlite` (loaded threads only) | None | None | None |
 | **Active signal** | Strong (`lsof` rollout FD on desktop app-server) | Process check + transcript `mtime < 45s` + `flock` | Process check + host-sync `mtime < 45s` + `flock` | N/A |
