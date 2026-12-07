@@ -6,6 +6,7 @@
 """Self-contained tests for omnibus (uses isolated temp dirs; never touches live state)."""
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -48,7 +49,7 @@ def make_fixture(root: Path) -> dict[str, str]:
     # Codex DBs (also test version suffix sorting: state_5 + state_12 -> picks 12)
     (cx / "state_5.sqlite").touch()
     state_db = cx / "state_12.sqlite"
-    with sqlite3.connect(state_db) as con:
+    with contextlib.closing(sqlite3.connect(state_db)) as con:
         con.execute(
             "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INT, updated_at INT, "
             "source TEXT, model_provider TEXT, cwd TEXT, title TEXT, sandbox_policy TEXT, approval_mode TEXT, "
@@ -66,7 +67,7 @@ def make_fixture(root: Path) -> dict[str, str]:
         con.commit()
 
     hist_db = cx / "thread_history_1.sqlite"
-    with sqlite3.connect(hist_db) as con:
+    with contextlib.closing(sqlite3.connect(hist_db)) as con:
         con.execute(
             "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INT, status TEXT, "
             "error_json TEXT, started_at INT, completed_at INT, final_agent_item_id TEXT, "
@@ -295,6 +296,98 @@ class OmnibusTests(unittest.TestCase):
                 with omnibus.session_lock("unit-test-lock"):
                     pass
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_ro_closes_fds_and_handles_special_path_chars(self):
+        # Bracket + question-mark in CODEX_HOME tests glob.escape + SQLite URI quoting
+        weird = self.root / "dir[1]?x"
+        weird.mkdir()
+        db = weird / "state_1.sqlite"
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("CREATE TABLE t (x INT)")
+            con.execute("INSERT INTO t VALUES (42)")
+            con.commit()
+        old = os.environ.get("CODEX_HOME")
+        try:
+            os.environ["CODEX_HOME"] = str(weird)
+            self.assertEqual(omnibus.cx_db("state"), str(db))
+            base_fds = len(os.listdir("/dev/fd"))
+            for _ in range(30):
+                with omnibus.ro(str(db)) as con:
+                    self.assertEqual(con.execute("SELECT x FROM t").fetchone()[0], 42)
+            after_fds = len(os.listdir("/dev/fd"))
+            self.assertLessEqual(after_fds - base_fds, 2, f"FD leak detected: {base_fds} -> {after_fds}")
+        finally:
+            if old is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = old
+
+    def test_audit_jsonl_skips_replay_and_synthetic_and_blocks_send(self):
+        cl_3p = self.root / "Claude-3p"
+        lam_reg = cl_3p / "local-agent-mode-sessions" / "org1" / "acct1"
+        lam_root = lam_reg / "12345678"
+        (lam_root / "outputs").mkdir(parents=True, exist_ok=True)
+        lam_id = "44444444-5555-4666-8777-888888888888"
+        (lam_reg / "local_12345678-0000-4000-8000-000000000000.json").write_text(json.dumps({
+            "sessionId": "local_12345678-0000-4000-8000-000000000000",
+            "cliSessionId": lam_id,
+            "title": "Audit only LAM",
+            "cwd": str(lam_root / "outputs"),
+            "lastActivityAt": 4100000,
+        }))
+        audit = lam_root / "audit.jsonl"
+        audit.write_text(
+            json.dumps({"type": "user", "uuid": "u1", "client_platform": "desktop_app", "message": {"content": "real prompt"}}) + "\n"
+            + json.dumps({"type": "user", "uuid": "u1", "isReplay": True, "message": {"content": "real prompt"}}) + "\n"
+            + json.dumps({"type": "user", "uuid": "u2", "isSynthetic": True, "message": {"content": "internal"}}) + "\n"
+            + json.dumps({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "reply"}]}}) + "\n"
+        )
+        old_t = time.time() - 300
+        os.utime(audit, (old_t, old_t))
+        self.env["CLAUDE_APP_SUPPORT"] = os.pathsep.join([str(self.root / "claude_app"), str(cl_3p)])
+
+        # Read deduplicates isReplay and skips isSynthetic
+        r = self.run_cli("read", lam_id, "--json")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual([i["text"] for i in json.loads(r.stdout)["items"]], ["real prompt", "reply"])
+
+        # Status reports send_ready=False and send refuses even with --allow-host-resume
+        st = json.loads(self.run_cli("status", lam_id, "--json").stdout)
+        self.assertFalse(st["send_ready"])
+        self.assertIn("audit.jsonl", st["send_blocker"])
+
+        r_send = self.run_cli("send", lam_id, "hi", "--allow-host-resume", "--json")
+        self.assertEqual(r_send.returncode, 2)
+        self.assertIn("audit.jsonl", json.loads(r_send.stderr)["error"])
+
+    def test_archived_claude_excluded_from_list_and_prefix_but_exact_id_works(self):
+        code_reg = self.root / "claude_app" / "claude-code-sessions" / "org1" / "acct1"
+        arch_id = "11111111-9999-4333-8444-555555555555"
+        (code_reg / "local_arch.json").write_text(json.dumps({
+            "sessionId": "local_arch",
+            "cliSessionId": arch_id,
+            "title": "Alpha shared title",
+            "cwd": str(self.root / "work_a"),
+            "lastActivityAt": 9000000,
+            "isArchived": True,
+        }))
+        # List excludes archived
+        ids = [s["id"] for s in json.loads(self.run_cli("list", "-b", "claude", "--json").stdout)["sessions"]]
+        self.assertNotIn(arch_id, ids)
+        # Prefix `11111111` still resolves unambiguously to the active session (not blocked by archived)
+        st = json.loads(self.run_cli("status", "11111111", "-b", "claude", "--json").stdout)
+        self.assertEqual(st["id"], "11111111-2222-4333-8444-555555555555")
+        # Exact archived ID still resolves when requested explicitly
+        st2 = json.loads(self.run_cli("status", arch_id, "-b", "claude", "--json").stdout)
+        self.assertEqual(st2["id"], arch_id)
+
+    def test_json_argparse_error_is_valid_json_on_stderr(self):
+        r = self.run_cli("--json", "list", "--bogus-flag")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, "")
+        err = json.loads(r.stderr)
+        self.assertEqual(err["exit_code"], 2)
+        self.assertIn("--bogus-flag", err["error"])
 
     def test_claude_3p_discovery_profile_and_audit_fallback(self):
         # Add a second root named Claude-3p alongside the 1p root via pathsep

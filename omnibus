@@ -29,10 +29,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 # ---------------------------------------------------------------- errors & exit codes
 EXIT_OK = 0
@@ -190,12 +191,21 @@ def session_lock(key: str):
 
 
 # ---------------------------------------------------------------- shared helpers
-def glob_escape(s: str) -> str:
+def sql_glob_escape(s: str) -> str:
     return s.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
 
 
 def like_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _canon(path: str | None) -> str:
+    if not path:
+        return ""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
 
 
 def fmt_ts(ms: int | float | None) -> str:
@@ -213,6 +223,8 @@ def _ps_table() -> dict[int, tuple[int, str]]:
         out = subprocess.check_output(
             ["ps", "-eo", "pid=,ppid=,command="],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
@@ -240,7 +252,7 @@ def _has_ancestor(procs: dict[int, tuple[int, str]], pid: int, needle: str) -> b
 
 # ---------------------------------------------------------------- codex backend
 def cx_db_optional(name: str) -> str | None:
-    hits = glob.glob(os.path.join(codex_home(), f"{name}_*.sqlite"))
+    hits = glob.glob(os.path.join(glob.escape(codex_home()), f"{name}_*.sqlite"))
     if not hits:
         return None
 
@@ -261,10 +273,20 @@ def cx_db(name: str) -> str:
     return p
 
 
-def ro(path: str) -> sqlite3.Connection:
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+@contextlib.contextmanager
+def ro(path: str):
+    """Open a read-only SQLite connection and guarantee close() on exit.
+
+    Note: `with sqlite3.connect(...)` only commits/rolls back transactions —
+    it does NOT close the connection, which leaks FDs in polling loops.
+    """
+    uri = f"file:{urllib.parse.quote(path, safe='/')}?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=5)
     con.row_factory = sqlite3.Row
-    return con
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def cx_cli() -> str:
@@ -293,7 +315,7 @@ def cx_desktop_app_server_pids() -> list[int]:
 
 
 def cx_loaded_rollouts() -> set[str]:
-    """Return rollout file paths currently held open by ChatGPT.app's app-server."""
+    """Return canonical rollout file paths currently held open by ChatGPT.app's app-server."""
     pids = cx_desktop_app_server_pids()
     if not pids:
         return set()
@@ -302,6 +324,8 @@ def cx_loaded_rollouts() -> set[str]:
             ["lsof", "-p", ",".join(str(p) for p in pids), "-Fn"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -309,7 +333,7 @@ def cx_loaded_rollouts() -> set[str]:
     paths: set[str] = set()
     for line in res.stdout.splitlines():
         if line.startswith("n") and line.endswith(".jsonl") and "/sessions/" in line:
-            paths.add(line[1:])
+            paths.add(_canon(line[1:]))
     return paths
 
 
@@ -338,7 +362,7 @@ def cx_list_sessions(limit: int, loaded_rollouts: set[str] | None = None) -> lis
             "cwd": r["cwd"],
             "updated_at_ms": r["recency_at_ms"] or 0,
             "pinned": bool(r["is_pinned"]),
-            "app_loaded": bool(rp and rp in loaded),
+            "app_loaded": bool(rp and _canon(rp) in loaded),
             "transcript_path": rp if (rp and os.path.exists(rp)) else None,
             "rollout_path": rp,
         })
@@ -366,7 +390,7 @@ def cx_search_sessions(term: str, limit: int = 30, loaded_rollouts: set[str] | N
             "cwd": r["cwd"],
             "updated_at_ms": r["recency_at_ms"] or 0,
             "pinned": bool(r["is_pinned"]),
-            "app_loaded": bool(r["rollout_path"] and r["rollout_path"] in loaded),
+            "app_loaded": bool(r["rollout_path"] and _canon(r["rollout_path"]) in loaded),
             "transcript_path": r["rollout_path"] if (r["rollout_path"] and os.path.exists(r["rollout_path"])) else None,
             "rollout_path": r["rollout_path"],
         }
@@ -400,8 +424,8 @@ def cx_find_candidates(ref: str) -> tuple[str, list[dict[str, Any]]]:
             return "exact", [to_session(row)]
         if len(ref) >= 4 and ref[0].isalnum():
             rows = con.execute(
-                f"SELECT {cols} FROM threads WHERE id GLOB ? ORDER BY recency_at_ms DESC LIMIT 25",
-                (glob_escape(ref) + "*",),
+                f"SELECT {cols} FROM threads WHERE archived = 0 AND id GLOB ? ORDER BY recency_at_ms DESC LIMIT 26",
+                (sql_glob_escape(ref) + "*",),
             ).fetchall()
             if rows:
                 return "prefix", [to_session(r) for r in rows]
@@ -409,7 +433,7 @@ def cx_find_candidates(ref: str) -> tuple[str, list[dict[str, Any]]]:
         rows = con.execute(
             f"SELECT {cols} FROM threads WHERE archived = 0 AND preview != '' "
             "AND (title LIKE ? ESCAPE '\\' OR first_user_message LIKE ? ESCAPE '\\' OR preview LIKE ? ESCAPE '\\') "
-            "ORDER BY recency_at_ms DESC LIMIT 25",
+            "ORDER BY recency_at_ms DESC LIMIT 26",
             (pat, pat, pat),
         ).fetchall()
         if rows:
@@ -607,8 +631,10 @@ def _cx_wait_for_queued_turn(
     deadline = t0 + timeout
     hist_db = cx_db("thread_history")
     queue_db = cx_db("queue")
+    canon_rollout = _canon(rollout_path)
     turn_id: str | None = None
     unloaded_since: float | None = None
+    dequeued_without_item_since: float | None = None
 
     while time.monotonic() < deadline:
         if turn_id is None:
@@ -632,64 +658,77 @@ def _cx_wait_for_queued_turn(
                     still_queued = qcon.execute(
                         "SELECT 1 FROM queued_items WHERE id = ?", (client_id,)
                     ).fetchone() is not None
-                if still_queued and rollout_path and rollout_path not in cx_loaded_rollouts():
-                    if unloaded_since is None:
-                        unloaded_since = time.monotonic()
-                    elif time.monotonic() - unloaded_since >= 10:
+                if still_queued:
+                    dequeued_without_item_since = None
+                    if canon_rollout and canon_rollout not in cx_loaded_rollouts():
+                        if unloaded_since is None:
+                            unloaded_since = time.monotonic()
+                        elif time.monotonic() - unloaded_since >= 10:
+                            raise OmnibusError(
+                                "message was queued, but ChatGPT.app no longer has this thread loaded "
+                                "— open the thread in ChatGPT.app or re-run `omnibus send` to wake it",
+                                code=EXIT_RUNTIME,
+                                data={"client_id": client_id, "thread_id": tid},
+                            )
+                    else:
+                        unloaded_since = None
+                else:
+                    unloaded_since = None
+                    if dequeued_without_item_since is None:
+                        dequeued_without_item_since = time.monotonic()
+                    elif time.monotonic() - dequeued_without_item_since >= 30:
                         raise OmnibusError(
-                            "message was queued, but ChatGPT.app no longer has this thread loaded "
-                            "— open the thread in ChatGPT.app or re-run `omnibus send` to wake it",
+                            "queued row was removed by ChatGPT.app, but no matching userMessage "
+                            "appeared in thread_history after 30s — check `omnibus read`",
                             code=EXIT_RUNTIME,
                             data={"client_id": client_id, "thread_id": tid},
                         )
-                else:
-                    unloaded_since = None
                 time.sleep(0.5)
                 continue
 
+        # Poll turn state; close connection BEFORE sleeping so WAL snapshots aren't pinned.
         with ro(hist_db) as con:
             trow = con.execute(
                 "SELECT status, final_agent_item_id, error_json FROM thread_turns "
                 "WHERE thread_id = ? AND turn_id = ?",
                 (tid, turn_id),
             ).fetchone()
-            if not trow or trow["status"] == "inProgress":
-                time.sleep(0.5)
-                continue
-            status = trow["status"]
-            if status != "completed":
-                raise OmnibusError(
-                    f"codex turn {turn_id} ended with status={status}: {trow['error_json'] or ''}".strip(),
-                    code=EXIT_RUNTIME,
-                    data={"thread_id": tid, "turn_id": turn_id, "turn_status": status},
-                )
-            reply = ""
-            final_id = trow["final_agent_item_id"]
-            if final_id:
-                arow = con.execute(
-                    "SELECT item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? AND item_id = ?",
-                    (tid, turn_id, final_id),
-                ).fetchone()
-                if arow and arow["item_json"]:
-                    reply = (json.loads(arow["item_json"]).get("text") or "").strip()
-            if not reply:
-                arow = con.execute(
-                    "SELECT item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? "
-                    "AND item_type = 'agentMessage' ORDER BY rollout_ordinal DESC LIMIT 1",
-                    (tid, turn_id),
-                ).fetchone()
-                if arow and arow["item_json"]:
-                    reply = (json.loads(arow["item_json"]).get("text") or "").strip()
-            return {
-                "status": "completed",
-                "engine": "desktop_app_server",
-                "session_id": tid,
-                "harness": "codex",
-                "turn_id": turn_id,
-                "client_id": client_id,
-                "reply": reply,
-                "duration_s": round(time.monotonic() - t0, 2),
-            }
+            if trow and trow["status"] != "inProgress":
+                status = trow["status"]
+                if status != "completed":
+                    raise OmnibusError(
+                        f"codex turn {turn_id} ended with status={status}: {trow['error_json'] or ''}".strip(),
+                        code=EXIT_RUNTIME,
+                        data={"thread_id": tid, "turn_id": turn_id, "turn_status": status},
+                    )
+                reply = ""
+                final_id = trow["final_agent_item_id"]
+                if final_id:
+                    arow = con.execute(
+                        "SELECT item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? AND item_id = ?",
+                        (tid, turn_id, final_id),
+                    ).fetchone()
+                    if arow and arow["item_json"]:
+                        reply = (json.loads(arow["item_json"]).get("text") or "").strip()
+                if not reply:
+                    arow = con.execute(
+                        "SELECT item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? "
+                        "AND item_type = 'agentMessage' ORDER BY rollout_ordinal DESC LIMIT 1",
+                        (tid, turn_id),
+                    ).fetchone()
+                    if arow and arow["item_json"]:
+                        reply = (json.loads(arow["item_json"]).get("text") or "").strip()
+                return {
+                    "status": "completed",
+                    "engine": "desktop_app_server",
+                    "session_id": tid,
+                    "harness": "codex",
+                    "turn_id": turn_id,
+                    "client_id": client_id,
+                    "reply": reply,
+                    "duration_s": round(time.monotonic() - t0, 2),
+                }
+        time.sleep(0.5)
 
     raise OmnibusError(
         f"timed out after {timeout}s waiting for codex turn on {tid}",
@@ -701,9 +740,10 @@ def _cx_wait_for_queued_turn(
 def cx_send(session: dict[str, Any], message: str, *, async_mode: bool, timeout: int) -> dict[str, Any]:
     tid = session["id"]
     rollout = session.get("rollout_path")
+    canon_rollout = _canon(rollout)
     cwd = session.get("cwd")
 
-    if rollout and rollout in cx_loaded_rollouts():
+    if canon_rollout and canon_rollout in cx_loaded_rollouts():
         with ro(cx_db("thread_history")) as con:
             pre_ordinal = con.execute(
                 "SELECT COALESCE(MAX(rollout_ordinal), 0) FROM thread_items WHERE thread_id = ?",
@@ -733,7 +773,7 @@ def cx_send(session: dict[str, Any], message: str, *, async_mode: bool, timeout:
         raise OmnibusError(f"thread cwd no longer exists: {cwd} (cannot wake)", code=EXIT_RUNTIME)
 
     with session_lock(f"codex-{tid}"):
-        if rollout and rollout in cx_loaded_rollouts():
+        if canon_rollout and canon_rollout in cx_loaded_rollouts():
             with ro(cx_db("thread_history")) as con:
                 pre_ordinal = con.execute(
                     "SELECT COALESCE(MAX(rollout_ordinal), 0) FROM thread_items WHERE thread_id = ?",
@@ -755,6 +795,8 @@ def cx_send(session: dict[str, Any], message: str, *, async_mode: bool, timeout:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 start_new_session=True,
             )
             try:
@@ -810,7 +852,7 @@ def cl_binary(preferred_root: str | None = None) -> str:
 
     for base in roots:
         hits = glob.glob(
-            os.path.join(base, "claude-code", "*", "*", "claude.app", "Contents", "MacOS", "claude")
+            os.path.join(glob.escape(base), "claude-code", "*", "*", "claude.app", "Contents", "MacOS", "claude")
         )
         if hits:
             return max(hits, key=verkey)
@@ -829,38 +871,45 @@ def cl_slug(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
-def cl_find_transcript(d: dict[str, Any]) -> str | None:
+def cl_find_transcript(d: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return (transcript_path, resumable_by_cli).
+
+    For LAM sessions, `.claude/projects/*/<cli>.jsonl` is resumable by the CLI;
+    `audit.jsonl` is read/watch-only (`resumable_by_cli=False`).
+    """
     cli = d.get("cliSessionId") or ""
     cwd = d.get("cwd") or ""
     if not cli:
-        return None
+        return None, False
     if d.get("_kind") == "lam":
         root = d.get("_session_root")
         if root:
-            hits = glob.glob(os.path.join(root, ".claude", "projects", "*", glob_escape(cli) + ".jsonl"))
+            hits = glob.glob(
+                os.path.join(glob.escape(root), ".claude", "projects", "*", glob.escape(cli) + ".jsonl")
+            )
             if hits:
-                return max(hits, key=os.path.getmtime)
+                return max(hits, key=os.path.getmtime), True
             audit = os.path.join(root, "audit.jsonl")
             if os.path.exists(audit):
-                return audit
-        return None
+                return audit, False
+        return None, False
     cfg = claude_user_config()
     direct = os.path.join(cfg, "projects", cl_slug(cwd), cli + ".jsonl")
     if os.path.exists(direct):
-        return direct
-    hits = glob.glob(os.path.join(cfg, "projects", "*", glob_escape(cli) + ".jsonl"))
-    return max(hits, key=os.path.getmtime) if hits else None
+        return direct, True
+    hits = glob.glob(os.path.join(glob.escape(cfg), "projects", "*", glob.escape(cli) + ".jsonl"))
+    return (max(hits, key=os.path.getmtime), True) if hits else (None, False)
 
 
 def cl_process_signals() -> tuple[set[str], set[str]]:
-    """Return (live_desktop_cwds, active_resume_session_ids) in O(1) subprocesses."""
+    """Return (canonical_live_desktop_cwds, active_resume_session_ids) in O(1) subprocesses."""
     procs = _ps_table()
     active_resumes: set[str] = set()
     desktop_claude_pids: list[int] = []
     for pid, (_, cmd) in procs.items():
         if "claude" not in cmd:
             continue
-        m = re.search(r"--resume\s+([0-9a-fA-F-]{8,})", cmd)
+        m = re.search(r"--resume(?:=|\s+)([0-9a-fA-F-]{8,})", cmd)
         if m:
             active_resumes.add(m.group(1).lower())
         if "claude-code/" in cmd and "--input-format stream-json" in cmd and _has_ancestor(
@@ -875,11 +924,13 @@ def cl_process_signals() -> tuple[set[str], set[str]]:
                 ["lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(str(p) for p in desktop_claude_pids)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             for line in res.stdout.splitlines():
                 if line.startswith("n/"):
-                    live_cwds.add(line[1:])
+                    live_cwds.add(_canon(line[1:]))
         except (OSError, subprocess.TimeoutExpired):
             pass
     return live_cwds, active_resumes
@@ -889,7 +940,7 @@ def _num_ts(val: Any) -> float:
     return float(val) if isinstance(val, (int, float)) else 0.0
 
 
-def cl_raw_sessions(backend: str = "claude") -> list[dict[str, Any]]:
+def cl_raw_sessions(backend: str = "claude", *, include_archived: bool = False) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     specs = [("claude-code-sessions", "code", "claude:code"), ("local-agent-mode-sessions", "lam", "claude:lam")]
     for profile, base in claude_app_support_dirs():
@@ -898,13 +949,15 @@ def cl_raw_sessions(backend: str = "claude") -> list[dict[str, Any]]:
         for reg, kind, harness_id in specs:
             if not backend_includes(backend, harness_id):
                 continue
-            for f in glob.glob(os.path.join(base, reg, "*", "*", "local_*.json")):
+            for f in glob.glob(os.path.join(glob.escape(base), reg, "*", "*", "local_*.json")):
                 try:
                     with open(f, encoding="utf-8") as fh:
                         d = json.load(fh)
                 except (json.JSONDecodeError, OSError):
                     continue
                 if not d.get("cliSessionId"):
+                    continue
+                if not include_archived and d.get("isArchived"):
                     continue
                 d["_kind"] = kind
                 d["_harness"] = harness_id
@@ -927,7 +980,7 @@ def cl_raw_sessions(backend: str = "claude") -> list[dict[str, Any]]:
 
 def _cl_to_session(d: dict[str, Any], live_cwds: set[str] | None = None) -> dict[str, Any]:
     cwd = d.get("cwd") or ""
-    tpath = cl_find_transcript(d)
+    tpath, resumable = cl_find_transcript(d)
     return {
         "harness": d["_harness"],
         "profile": d.get("_profile", "1p"),
@@ -937,8 +990,9 @@ def _cl_to_session(d: dict[str, Any], live_cwds: set[str] | None = None) -> dict
         "cwd": cwd,
         "updated_at_ms": int(_num_ts(d.get("lastActivityAt") or d.get("createdAt"))),
         "pinned": bool(d.get("isPinned")),
-        "app_loaded": bool(live_cwds and cwd in live_cwds),
+        "app_loaded": bool(live_cwds and cwd and _canon(cwd) in live_cwds),
         "transcript_path": tpath,
+        "resumable_transcript": resumable,
         "_raw": d,
     }
 
@@ -962,28 +1016,30 @@ def cl_search_sessions(term: str, limit: int = 30, backend: str = "claude") -> l
 
 def cl_find_candidates(ref: str, backend: str = "claude") -> tuple[str, list[dict[str, Any]]]:
     ref_l = ref.strip().lower()
-    raw = cl_raw_sessions(backend)
-    if not raw:
+    # Exact ID matches include archived sessions; prefix/title search only non-archived.
+    all_raw = cl_raw_sessions(backend, include_archived=True)
+    if not all_raw:
         return "none", []
 
     exact = [
-        d for d in raw
+        d for d in all_raw
         if any((d.get(k) or "").lower() == ref_l for k in ("cliSessionId", "sessionId"))
     ]
     if exact:
         return "exact", [_cl_to_session(d) for d in exact]
 
+    raw = [d for d in all_raw if not d.get("isArchived")]
     if len(ref_l) >= 4:
         pref = [
             d for d in raw
             if any((d.get(k) or "").lower().startswith(ref_l) for k in ("cliSessionId", "sessionId"))
         ]
         if pref:
-            return "prefix", [_cl_to_session(d) for d in pref]
+            return "prefix", [_cl_to_session(d) for d in pref[:26]]
 
     title_hits = [d for d in raw if ref_l in (d.get("title") or "").lower()]
     if title_hits:
-        return "title", [_cl_to_session(d) for d in title_hits[:25]]
+        return "title", [_cl_to_session(d) for d in title_hits[:26]]
     return "none", []
 
 
@@ -993,7 +1049,7 @@ def cl_parse_line(line: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     t = d.get("type")
-    if t not in ("user", "assistant") or d.get("isSidechain"):
+    if t not in ("user", "assistant") or d.get("isSidechain") or d.get("isReplay") or d.get("isSynthetic"):
         return None
     msg = d.get("message")
     if not isinstance(msg, dict):
@@ -1092,6 +1148,11 @@ def cl_send(
     cwd = session.get("cwd")
     if not cwd or not os.path.isdir(cwd):
         raise OmnibusError(f"session cwd no longer exists: {cwd}", code=EXIT_RUNTIME)
+    if not session.get("resumable_transcript"):
+        raise OmnibusError(
+            "session only has an audit.jsonl log (no resumable .claude/projects transcript) — read/watch only",
+            code=EXIT_USAGE,
+        )
 
     env = dict(os.environ)
     if session["harness"] == "claude:lam":
@@ -1116,6 +1177,8 @@ def cl_send(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,
         )
         try:
@@ -1185,20 +1248,22 @@ def resolve_session(ref: str, backend: str) -> dict[str, Any]:
     best.sort(key=lambda s: s["updated_at_ms"], reverse=True)
 
     if len(best) > 1:
-        lines = [f"{ref!r} is ambiguous ({len(best)} matches) — pass a full ID or narrow with -b:"]
+        count_label = f"{len(best) - 1}+" if len(best) > 25 else str(len(best))
+        lines = [f"{ref!r} is ambiguous ({count_label} matches) — pass a full ID or narrow with -b:"]
         cand_data = []
         for s in best[:10]:
-            lines.append(f"  [{s['harness']:11}] {s['id']}  {s['title'][:55]}")
+            tag = f"{s['harness']}:{s['profile']}" if s.get("profile") == "3p" else s["harness"]
+            lines.append(f"  [{tag:14}] {s['id']}  {s['title'][:55]}")
             cand_data.append({"harness": s["harness"], "id": s["id"], "title": s["title"]})
         raise OmnibusError("\n".join(lines), code=EXIT_USAGE, data={"candidates": cand_data})
 
     chosen = best[0]
     if chosen["harness"] == "codex":
         rp = chosen.get("rollout_path")
-        chosen["app_loaded"] = bool(rp and rp in cx_loaded_rollouts())
+        chosen["app_loaded"] = bool(rp and _canon(rp) in cx_loaded_rollouts())
     else:
         live_cwds, _ = cl_process_signals()
-        chosen["app_loaded"] = bool(chosen.get("cwd") and chosen["cwd"] in live_cwds)
+        chosen["app_loaded"] = bool(chosen.get("cwd") and _canon(chosen["cwd"]) in live_cwds)
     return chosen
 
 
@@ -1227,11 +1292,11 @@ def cmd_harnesses(as_json: bool) -> None:
     cl_dirs = claude_app_support_dirs()
     cl_code_profiles = [
         prof for prof, base in cl_dirs
-        if glob.glob(os.path.join(base, "claude-code-sessions", "*", "*", "local_*.json"))
+        if glob.glob(os.path.join(glob.escape(base), "claude-code-sessions", "*", "*", "local_*.json"))
     ]
     cl_lam_profiles = [
         prof for prof, base in cl_dirs
-        if glob.glob(os.path.join(base, "local-agent-mode-sessions", "*", "*", "local_*.json"))
+        if glob.glob(os.path.join(glob.escape(base), "local-agent-mode-sessions", "*", "*", "local_*.json"))
     ]
     detected = {
         "codex": {"installed": cx_ok, "desktop_running": bool(cx_pids)},
@@ -1314,28 +1379,41 @@ def cmd_search(backend: str, term: str, as_json: bool) -> None:
         return
     for s in sessions:
         state = "loaded" if s["app_loaded"] else "cold  "
-        print(f"  {fmt_ts(s['updated_at_ms'])}  [{s['harness']:11}] {state} {s['id']}  {s['title'][:55]}")
+        disk = "✓" if s["transcript_path"] else "✗"
+        tag = f"{s['harness']}:{s['profile']}" if s.get("profile") == "3p" else s["harness"]
+        print(f"  {fmt_ts(s['updated_at_ms'])}  [{tag:14}] {state} {disk} {s['id']}  {s['title'][:55]}")
 
 
 def cmd_status(backend: str, ref: str, as_json: bool) -> None:
     s = resolve_session(ref, backend)
     info = public_session(s)
     info["transcript_path"] = s.get("transcript_path")
+    cwd = s.get("cwd")
+    cwd_ok = bool(cwd and os.path.isdir(cwd))
     if s["harness"] == "codex":
         info.update(cx_turn_state(s["id"]))
         info["send_mode"] = "queue_db (live)" if s["app_loaded"] else "ephemeral_codex_cli (wake)"
         info["supports_async"] = bool(s["app_loaded"])
         info["requires_allow_host_resume"] = False
-        info["send_ready"] = True
-        info["send_blocker"] = None
+        blocker = None if (s["app_loaded"] or cwd_ok) else f"thread cwd no longer exists: {cwd}"
+        info["send_ready"] = blocker is None
+        info["send_blocker"] = blocker
     else:
-        reason = cl_active_reason(s)
         is_lam = s["harness"] == "claude:lam"
         info["send_mode"] = "bundled_claude_cli_host (no VM)" if is_lam else "bundled_claude_cli"
         info["supports_async"] = False
         info["requires_allow_host_resume"] = is_lam
-        info["send_ready"] = reason is None
-        info["send_blocker"] = reason
+        blocker: str | None = None
+        if not cwd_ok:
+            blocker = f"session cwd no longer exists: {cwd}"
+        elif not s.get("resumable_transcript"):
+            blocker = "read/watch only (audit.jsonl without resumable .claude/projects transcript)"
+        else:
+            blocker = cl_active_reason(s)
+        if blocker is None and is_lam:
+            blocker = "requires --allow-host-resume (LAM runs in VM; external resume runs on macOS host)"
+        info["send_ready"] = blocker is None
+        info["send_blocker"] = blocker
 
     if as_json:
         print(json.dumps(info, indent=2))
@@ -1571,8 +1649,18 @@ Global flags (`--json`, `-b/--backend`) work either before or after the command.
 
 
 # ---------------------------------------------------------------- CLI
+class OmnibusArgumentParser(argparse.ArgumentParser):
+    """Emit structured JSON on stderr for usage errors when --json is present."""
+
+    def error(self, message: str):
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"error": message, "exit_code": EXIT_USAGE}), file=sys.stderr)
+            self.exit(EXIT_USAGE)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+    common = OmnibusArgumentParser(add_help=False)
     common.add_argument(
         "-b", "--backend",
         choices=BACKEND_CHOICES,
@@ -1586,7 +1674,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit machine-readable JSON (JSONL for watch)",
     )
 
-    p = argparse.ArgumentParser(
+    p = OmnibusArgumentParser(
         prog="omnibus",
         description="Unified CLI for desktop-hosted coding-agent sessions (Codex + Claude).",
         epilog="Run `omnibus --agent` for agent-oriented usage instructions.",
@@ -1671,6 +1759,15 @@ def main(argv: list[str] | None = None) -> None:
             case "watch":
                 cmd_watch(backend, args.ref, args.poll, as_json)
     except KeyboardInterrupt:
+        sys.exit(EXIT_OK)
+    except BrokenPipeError:
+        # Standard Unix pipe behavior (e.g. `omnibus read <id> | head`): exit cleanly.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
         sys.exit(EXIT_OK)
     except OmnibusError as e:
         if as_json:
